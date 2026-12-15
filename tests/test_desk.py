@@ -189,7 +189,7 @@ def test_same_ticket_twice_with_fresh_store_still_one_refund(world, tmp_path):
 def test_approval_decided_before_request_is_stored(world, store):
     """Out of order: the decision arrives, then the desk records the approval."""
     tid = ticket_for(world, "E2")
-    store.record_approval_decision("ap_1", "approved", {"approval_id": "ap_1"})
+    store.record_approval_decision("ap_1", "approved", {"approval_id": "ap_1"}, "prod-1")
     deliver(desk(store, world), tid)
 
     async def settle():

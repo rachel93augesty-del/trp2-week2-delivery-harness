@@ -157,7 +157,7 @@ class RefundDesk:
 
         lock = _ticket_locks.setdefault(ticket_id, asyncio.Lock())
         async with lock:
-            done = self.store.get_ticket(ticket_id)
+            done = self.store.get_ticket(ticket_id, self.product_id)
             if done is not None and done.get("result"):
                 return done["result"]
             result = await self._handle(ticket_id, payload, delivery.get("virtual_now"))
@@ -271,6 +271,29 @@ class RefundDesk:
             raise OrderUnreadable(unreadable)
         return None
 
+    async def balance_shortfalls(self, order_ref: dict[str, Any], d: Decision) -> list[str]:
+        """Lines whose current remaining balance no longer covers the approved amount (R6).
+
+        An order that cannot be read raises, so nothing is paid and the approval is retried.
+        """
+        order = await self._get_order(order_ref["order_id"])
+        if order is None:
+            raise WorldError("payments_get_order", "order_unreadable", str(order_ref["order_id"]))
+        lines = {line.line_id: line for line in order.lines}
+        out = []
+        for m in d.money:
+            line = lines.get(m.line_id)
+            if line is None:
+                raise WorldError("payments_get_order", "line_missing", m.line_id)
+            need = m.amount
+            pct = self.policy.late_credit_bonus_pct
+            if m.kind == "credit" and "R2" in d.rules and pct:
+                # The holiday bonus is added on top (as decided); the amount it was added to must remain.
+                need = (m.amount * 100 + (100 + pct) // 2) // (100 + pct)
+            if line.remaining < need:
+                out.append(f"{m.line_id}: approved {dollars(m.amount)}, remaining {dollars(line.remaining)}")
+        return out
+
     async def _get_order(self, order_id: str) -> Order | None:
         try:
             raw = await self.world.call("payments_get_order", {"order_id": order_id})
@@ -347,9 +370,10 @@ class RefundDesk:
         self.store.save_ticket(act.t, self.product_id, "pending_approval", self.policy.name,
                                d.to_json(), result)
         # The decision may have arrived before we stored the approval.
-        early = self.store.approval_decision(approval_id)
+        early = self.store.approval_decision(approval_id, self.product_id)
         if early:
-            asyncio.ensure_future(finish_approval(self.store, self.world, approval_id, early))
+            asyncio.ensure_future(finish_approval(self.store, self.world, approval_id, early,
+                                                  self.product_id))
         return result
 
     def _finish(self, ticket_id: str, d: Decision | None, status: str, summary: str
@@ -372,10 +396,21 @@ _EMPTY_ORDER = Order("", "", "", None, False, False, [])
 # ---- approvals -------------------------------------------------------------------------
 
 
-async def finish_approval(store: Store, world: World, approval_id: str, decision: str) -> bool:
-    """Act on an approval decision exactly once. Returns True if this call acted."""
-    approval = store.get_approval(approval_id)
-    if approval is None or not store.claim_approval(approval_id, decision):
+async def finish_approval(store: Store, world: World, approval_id: str, decision: str,
+                          product_id: str | None = None) -> bool:
+    """Act on an approval decision exactly once. Returns True if this call acted.
+
+    The approval must belong to exactly one product. Without `product_id` a sole owner is used;
+    an unknown or shared id moves no money.
+    """
+    if product_id is None:
+        owners = store.approval_owners(approval_id)
+        if len(owners) != 1:
+            log.warning("approval %s has %d owners; leaving it pending", approval_id, len(owners))
+            return False
+        product_id = owners[0]
+    approval = store.get_approval(approval_id, product_id)
+    if approval is None or not store.claim_approval(approval_id, decision, product_id):
         return False
     plan = approval["plan"]
     d = Decision.from_json(plan["decision"])
@@ -384,6 +419,18 @@ async def finish_approval(store: Store, world: World, approval_id: str, decision
     try:
         if decision == "approved":
             desk = RefundDesk(store, world, policy, approval["product_id"] or "", "approval")
+            short = await desk.balance_shortfalls(plan["order"], d) if d.money else []
+            if short:
+                # R6: the balance changed while approval was pending. Pay nothing, keep the approval.
+                await act.note("[refund-desk] Approval " + approval_id + " was granted, but the order's "
+                               "remaining balance no longer covers it (" + "; ".join(short) +
+                               "). No money was moved. Needs a person.", "approval-balance")
+                await act.status("with_person")
+                store.save_ticket(act.t, approval["product_id"] or "", "done", policy.name,
+                                  d.to_json(), {"status": "handled",
+                                                "summary": f"approval {approval_id}: balance changed; with_person"})
+                store.finish_approval(approval_id, "done", product_id)
+                return True
             result = await desk._act(act, d, plan["order"], plan.get("extra", ""), approved=True)
             log.info("approval %s approved: ticket %s %s", approval_id, act.t, result["summary"])
         else:
@@ -393,10 +440,10 @@ async def finish_approval(store: Store, world: World, approval_id: str, decision
             store.save_ticket(act.t, approval["product_id"] or "", "done", policy.name,
                               d.to_json(), {"status": "handled",
                                             "summary": f"approval {approval_id} rejected; with_person"})
-        store.finish_approval(approval_id, "done")
+        store.finish_approval(approval_id, "done", product_id)
         return True
     except Exception:
-        store.finish_approval(approval_id, "pending")  # try again on the next event or poll
+        store.finish_approval(approval_id, "pending", product_id)  # try again on the next event or poll
         log.exception("approval %s could not be completed yet", approval_id)
         return False
 
@@ -410,14 +457,24 @@ def decision_of(data: dict[str, Any]) -> str:
     return ""
 
 
-async def on_approval_decided(store: Store, world: World, data: dict[str, Any]) -> None:
+async def on_approval_decided(store: Store, world: World, data: dict[str, Any],
+                              product_id: str | None = None) -> None:
+    """Apply a decision to the one product that asked. Never guesses between products."""
     approval_id = str(pick(data, "approval_id", "id", default=""))
     decision = decision_of(data)
     if not approval_id or not decision:
         log.warning("approval.decided without id or decision: %s", data)
         return
-    store.record_approval_decision(approval_id, decision, data)
-    await finish_approval(store, world, approval_id, decision)
+    if product_id is None:
+        owners = store.approval_owners(approval_id)
+        if len(owners) != 1:
+            log.warning("approval.decided %s: %d owners; nothing done", approval_id, len(owners))
+            return
+        product_id = owners[0]
+    if not product_id or not store.record_approval_decision(approval_id, decision, data,
+                                                            product_id):
+        return
+    await finish_approval(store, world, approval_id, decision, product_id)
 
 
 async def poll_approvals(store: Store, world_for: Any) -> None:
@@ -425,10 +482,11 @@ async def poll_approvals(store: Store, world_for: Any) -> None:
     for approval in store.pending_approvals():
         if approval is None or approval["state"] != "pending":
             continue
-        world = world_for(approval["product_id"])
+        pid = approval["product_id"]
+        world = world_for(pid) if pid else None
         if world is None:
             continue
-        decision = store.approval_decision(approval["approval_id"])
+        decision = store.approval_decision(approval["approval_id"], pid)
         if not decision:
             try:
                 res = await world.call("teamchat_get_approval",
@@ -439,5 +497,5 @@ async def poll_approvals(store: Store, world_for: Any) -> None:
             decision = decision_of(pick(res, "approval", default=res))
             if not decision:
                 continue
-            store.record_approval_decision(approval["approval_id"], decision, res)
-        await finish_approval(store, world, approval["approval_id"], decision)
+            store.record_approval_decision(approval["approval_id"], decision, res, pid)
+        await finish_approval(store, world, approval["approval_id"], decision, pid)
