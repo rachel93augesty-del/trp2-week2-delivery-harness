@@ -138,8 +138,9 @@ class Factory:
             return None
         return self.world_factory(w["mcp_url"], w[token])
 
-    def webhook_secret(self) -> str:
-        return self.store.any_world().get("webhook_secret", "")
+    def webhook_secrets(self) -> list[tuple[str, list[str]]]:
+        """Every stored run secret with the products that run built."""
+        return self.store.world_secrets()
 
     # ---- apps -----------------------------------------------------------------------
 
@@ -189,18 +190,27 @@ class Factory:
             except Exception:
                 log.exception("approval poll failed")
 
-    async def on_webhook(self, type_: str, data: dict[str, Any]) -> None:
+    async def on_webhook(self, type_: str, data: dict[str, Any],
+                         products: list[str] | None = None) -> None:
+        """`products` are those of the run whose secret signed the event."""
+        products = products or []
         if type_ == "approval.decided":
-            world = self.world(self._product_for_approval(data), "app_token")
+            approval_id = str(data.get("approval_id") or data.get("id") or "")
+            owners = [p for p in self.store.approval_owners(approval_id) if p in products]
+            if len(owners) == 1:
+                product = owners[0]
+            elif not owners and len(products) == 1:
+                product = products[0]      # arrived before the approval was stored
+            else:
+                log.warning("approval.decided %s: ownership unclear (owners %s, run products %s);"
+                            " left pending", approval_id, owners, products)
+                return
+            world = self.world(product, "app_token")
             if world is not None:
-                await on_approval_decided(self.store, world, data)
+                await on_approval_decided(self.store, world, data, product)
         elif type_ == "refund.settled":
             log.info("refund settled: %s", {k: data.get(k) for k in ("refund_id", "order_id",
                                                                        "amount", "status")})
-
-    def _product_for_approval(self, data: dict[str, Any]) -> str:
-        approval = self.store.get_approval(str(data.get("approval_id", "")))
-        return (approval or {}).get("product_id") or ""
 
     # ---- orders ---------------------------------------------------------------------
 
@@ -247,7 +257,7 @@ class Factory:
         if world.get("mcp_url") and world.get("factory_token"):
             try:
                 res = await self.world_factory(world["mcp_url"], world["factory_token"]).call(
-                    "mark_build_complete", {"order_id": oid, "release": self._release(pid, version)})
+                    "mark_build_complete", {"order_id": order["external_id"] or oid, "release": self._release(pid, version)})
                 log.info("mark_build_complete: %s", res)
             except Exception as exc:
                 log.exception("mark_build_complete failed")
@@ -293,7 +303,7 @@ class Factory:
         if url and token:
             try:
                 res = await self.world_factory(url, token).call("report_change_live", {
-                    "order_id": oid, "version": version, "commit_sha": _git("rev-parse", "HEAD"),
+                    "order_id": order["external_id"] or oid, "version": version, "commit_sha": _git("rev-parse", "HEAD"),
                     "endpoints": self._endpoints()})
                 log.info("report_change_live: %s", res)
             except Exception as exc:

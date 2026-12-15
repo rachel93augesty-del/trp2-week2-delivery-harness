@@ -19,7 +19,8 @@ from typing import Any
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
-    order_id     TEXT PRIMARY KEY,
+    order_id     TEXT PRIMARY KEY,   -- internal key; equals external_id unless a later run reused it
+    external_id  TEXT,               -- the order_id Sim Hours sent
     run_id       TEXT,
     kind         TEXT NOT NULL,
     product_id   TEXT NOT NULL,
@@ -105,40 +106,79 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
         self._lock = threading.Lock()
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring a database made by an earlier version up to date, keeping every row."""
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(orders)")}
+        if "external_id" not in columns:
+            self._db.execute("ALTER TABLE orders ADD COLUMN external_id TEXT")
+        self._db.execute("UPDATE orders SET external_id = order_id WHERE external_id IS NULL")
 
     # ---- orders -------------------------------------------------------------
 
     def insert_order_if_new(self, order: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """Insert the order unless its order_id exists. Returns (order row, created)."""
+        """Insert the order unless this run already sent it. Returns (order row, created).
+
+        An order is identified by (run_id, order_id): Sim Hours reuses order ids from run to run.
+        A repeat inside one run (or without a run_id) is the same order. The same order_id from
+        another run is a new order with its own internal key and, for a new product, its own
+        product_id, so its tickets, deliveries and versions stay apart from the earlier run's.
+        """
         now = time.time()
+        ext, run = order["order_id"], order.get("run_id")
         with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM orders WHERE order_id = ?", (order["order_id"],)
-            ).fetchone()
-            if row is not None:
-                return dict(row), False
+            rows = self._db.execute(
+                "SELECT * FROM orders WHERE external_id = ? ORDER BY created_at", (ext,)).fetchall()
+            same = [r for r in rows if run is None or r["run_id"] is None or r["run_id"] == run]
+            if same:
+                return dict(same[-1]), False
+            key = ext
+            if rows:
+                key = f"{ext}~{str(run)[-8:]}"
+                n = 1
+                while self._db.execute("SELECT 1 FROM orders WHERE order_id = ?", (key,)).fetchone():
+                    n += 1
+                    key = f"{ext}~{str(run)[-8:]}-{n}"
+            product_id = order.get("product_id") or key
             self._db.execute(
-                """INSERT INTO orders (order_id, run_id, kind, product_id, client_name,
+                """INSERT INTO orders (order_id, external_id, run_id, kind, product_id, client_name,
                    request_text, world_json, virtual_now, state, stage, note, release,
                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, ?, ?)""",
-                (
-                    order["order_id"],
-                    order.get("run_id"),
-                    order["kind"],
-                    order["product_id"],
-                    order.get("client_name"),
-                    order.get("request_text"),
-                    json.dumps(order.get("world") or {}),
-                    order.get("virtual_now"),
-                    now,
-                    now,
-                ),
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, ?, ?)""",
+                (key, ext, run, order["kind"], product_id, order.get("client_name"),
+                 order.get("request_text"), json.dumps(order.get("world") or {}),
+                 order.get("virtual_now"), now, now),
             )
-            row = self._db.execute(
-                "SELECT * FROM orders WHERE order_id = ?", (order["order_id"],)
-            ).fetchone()
+            row = self._db.execute("SELECT * FROM orders WHERE order_id = ?", (key,)).fetchone()
             return dict(row), True
+
+    def get_order_by_external(self, external_id: str) -> dict[str, Any] | None:
+        """The newest order Sim Hours knows by this order_id (runs do not overlap)."""
+        row = self._db.execute(
+            "SELECT * FROM orders WHERE external_id = ? ORDER BY created_at DESC LIMIT 1",
+            (external_id,)).fetchone()
+        return dict(row) if row else None
+
+    def product_for_run(self, product_id: str, run_id: str | None) -> str:
+        """The product a change order in this run means.
+
+        Sim Hours names the product the order refers to. If that product belongs to another run
+        and this run has built its own, the change is for this run's product.
+        """
+        if not run_id:
+            return product_id
+        mine = self._db.execute(
+            "SELECT product_id FROM orders WHERE run_id = ? AND kind = 'new_product' "
+            "ORDER BY created_at DESC", (run_id,)).fetchall()
+        if not mine or any(r["product_id"] == product_id for r in mine):
+            return product_id
+        owner = self._db.execute(
+            "SELECT run_id FROM orders WHERE product_id = ? AND kind = 'new_product'",
+            (product_id,)).fetchone()
+        if owner is None or owner["run_id"] in (None, run_id):
+            return product_id
+        return mine[0]["product_id"]
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:
         row = self._db.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
@@ -175,26 +215,34 @@ class Store:
 
     # ---- deliveries ---------------------------------------------------------
 
-    def get_delivery(self, request_id: str) -> dict[str, Any] | None:
-        row = self._db.execute(
-            "SELECT result_json FROM deliveries WHERE request_id = ?", (request_id,)
-        ).fetchone()
+    def get_delivery(self, request_id: str, product_id: str | None = None) -> dict[str, Any] | None:
+        """The first answer to this request on this product.
+
+        Rows are keyed "<product_id>|<request_id>". A row from before runs were separated has the
+        bare request_id; it still answers, but only for the product it was made for.
+        """
+        if product_id is None:
+            row = self._db.execute("SELECT result_json FROM deliveries WHERE request_id = ?",
+                                   (request_id,)).fetchone()
+        else:
+            row = self._db.execute(
+                """SELECT result_json FROM deliveries WHERE request_id = ?
+                   OR (request_id = ? AND product_id = ?)""",
+                (f"{product_id}|{request_id}", request_id, product_id)).fetchone()
         return json.loads(row["result_json"]) if row else None
 
     def save_delivery(self, request_id: str, product_id: str, kind: str, virtual_now: str,
                       result: dict[str, Any]) -> dict[str, Any]:
-        """Save the first result for a request_id. If one exists, return that instead."""
+        """Save the first result for a request on a product. If one exists, return that instead."""
         with self._lock:
-            row = self._db.execute(
-                "SELECT result_json FROM deliveries WHERE request_id = ?", (request_id,)
-            ).fetchone()
-            if row is not None:
-                return json.loads(row["result_json"])
+            first = self.get_delivery(request_id, product_id)
+            if first is not None:
+                return first
             self._db.execute(
                 """INSERT INTO deliveries (request_id, product_id, kind, virtual_now,
                    served_by_version, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (request_id, product_id, kind, virtual_now, result.get("served_by_version"),
-                 json.dumps(result), time.time()),
+                (f"{product_id}|{request_id}", product_id, kind, virtual_now,
+                 result.get("served_by_version"), json.dumps(result), time.time()),
             )
             return result
 
@@ -250,11 +298,22 @@ class Store:
 
     # ---- tickets ------------------------------------------------------------
 
-    def get_ticket(self, ticket_id: str) -> dict[str, Any] | None:
-        row = self._db.execute("SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+    def get_ticket(self, ticket_id: str, product_id: str | None = None) -> dict[str, Any] | None:
+        """This product's record of a ticket. Rows are keyed "<product_id>|<ticket_id>"; an older
+        row with the bare ticket_id answers only for the product it was made for."""
+        if product_id is None:
+            row = self._db.execute("SELECT * FROM tickets WHERE ticket_id = ?",
+                                   (ticket_id,)).fetchone()
+        else:
+            scoped = f"{product_id}|{ticket_id}"
+            row = self._db.execute(
+                """SELECT * FROM tickets WHERE ticket_id = ? OR (ticket_id = ? AND product_id = ?)
+                   ORDER BY ticket_id = ? DESC LIMIT 1""",
+                (scoped, ticket_id, product_id, scoped)).fetchone()
         if row is None:
             return None
         out = dict(row)
+        out["ticket_id"] = ticket_id
         out["result"] = json.loads(out.pop("result_json") or "null")
         out["decision"] = json.loads(out.pop("decision_json") or "null")
         return out
@@ -268,68 +327,146 @@ class Store:
                    ON CONFLICT(ticket_id) DO UPDATE SET state = excluded.state,
                    policy = excluded.policy, decision_json = excluded.decision_json,
                    result_json = excluded.result_json, updated_at = excluded.updated_at""",
-                (ticket_id, product_id, state, policy, json.dumps(decision), json.dumps(result),
-                 time.time()),
+                (f"{product_id}|{ticket_id}", product_id, state, policy, json.dumps(decision),
+                 json.dumps(result), time.time()),
             )
 
     # ---- approvals ----------------------------------------------------------
 
-    def save_approval(self, approval_id: str, ticket_id: str, product_id: str,
-                      plan: dict[str, Any]) -> None:
-        with self._lock:
-            self._db.execute(
-                """INSERT OR IGNORE INTO approvals (approval_id, ticket_id, product_id, state,
-                   decision, plan_json, updated_at) VALUES (?, ?, ?, 'pending', NULL, ?, ?)""",
-                (approval_id, ticket_id, product_id, json.dumps(plan), time.time()),
-            )
+    # Approvals and their decisions are keyed "product_id|approval_id", so two runs that are
+    # handed the same approval id never share a row. A legacy row (bare id) is read only for the
+    # product it was stored for.
 
-    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
-        row = self._db.execute("SELECT * FROM approvals WHERE approval_id = ?",
-                               (approval_id,)).fetchone()
-        if row is None:
+    def _approval_key(self, approval_id: str, product_id: str | None) -> str | None:
+        """The stored key of this product's approval, or None. Never guesses a product."""
+        if not product_id:
             return None
+        scoped = f"{product_id}|{approval_id}"
+        for key in (scoped, approval_id):
+            row = self._db.execute("SELECT product_id FROM approvals WHERE approval_id = ?",
+                                   (key,)).fetchone()
+            if row is not None and (key == scoped or row["product_id"] == product_id):
+                return key
+        return None
+
+    def approval_owners(self, approval_id: str) -> list[str]:
+        """Products that own an approval with this id (usually zero or one)."""
+        rows = self._db.execute(
+            "SELECT approval_id, product_id FROM approvals WHERE approval_id = ? "
+            "OR approval_id LIKE ?", (approval_id, "%|" + approval_id)).fetchall()
+        owners = {r["product_id"] or "" for r in rows
+                  if r["approval_id"].split("|", 1)[-1] == approval_id}
+        return sorted(owners)
+
+    def save_approval(self, approval_id: str, ticket_id: str, product_id: str,
+                      plan: dict[str, Any]) -> bool:
+        """True if stored now, False if this product already had it (a duplicate)."""
+        with self._lock:
+            if self._approval_key(approval_id, product_id):
+                return False
+            self._db.execute(
+                """INSERT INTO approvals (approval_id, ticket_id, product_id, state,
+                   decision, plan_json, updated_at) VALUES (?, ?, ?, 'pending', NULL, ?, ?)""",
+                (f"{product_id}|{approval_id}", ticket_id, product_id, json.dumps(plan),
+                 time.time()),
+            )
+            return True
+
+    def get_approval(self, approval_id: str, product_id: str | None = None
+                     ) -> dict[str, Any] | None:
+        """The approval of this product. Without a product only a sole owner is returned."""
+        if product_id is None:
+            owners = self.approval_owners(approval_id)
+            if len(owners) != 1:
+                return None
+            product_id = owners[0]
+        key = self._approval_key(approval_id, product_id)
+        if key is None:
+            return None
+        row = self._db.execute("SELECT * FROM approvals WHERE approval_id = ?", (key,)).fetchone()
         out = dict(row)
         out["plan"] = json.loads(out.pop("plan_json"))
+        out["approval_id"] = approval_id
         return out
 
-    def claim_approval(self, approval_id: str, decision: str) -> bool:
+    def claim_approval(self, approval_id: str, decision: str, product_id: str | None) -> bool:
         """Move a pending approval to executing. True for exactly one caller."""
         with self._lock:
+            key = self._approval_key(approval_id, product_id)
+            if key is None:
+                return False
             cur = self._db.execute(
                 """UPDATE approvals SET state = 'executing', decision = ?, updated_at = ?
                    WHERE approval_id = ? AND state = 'pending'""",
-                (decision, time.time(), approval_id))
+                (decision, time.time(), key))
             return cur.rowcount == 1
 
-    def finish_approval(self, approval_id: str, state: str = "done") -> None:
+    def finish_approval(self, approval_id: str, state: str = "done",
+                        product_id: str | None = None) -> None:
         with self._lock:
-            self._db.execute("UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ?",
-                             (state, time.time(), approval_id))
+            key = self._approval_key(approval_id, product_id)
+            if key is not None:
+                self._db.execute(
+                    "UPDATE approvals SET state = ?, updated_at = ? WHERE approval_id = ?",
+                    (state, time.time(), key))
 
     def pending_approvals(self) -> list[dict[str, Any]]:
         rows = self._db.execute(
-            "SELECT approval_id FROM approvals WHERE state IN ('pending', 'executing')").fetchall()
-        return [self.get_approval(r["approval_id"]) for r in rows]
+            "SELECT approval_id, product_id FROM approvals "
+            "WHERE state IN ('pending', 'executing')").fetchall()
+        out = []
+        for r in rows:
+            if r["product_id"]:
+                out.append(self.get_approval(r["approval_id"].split("|", 1)[-1], r["product_id"]))
+        return [a for a in out if a]
 
-    def record_approval_decision(self, approval_id: str, decision: str,
-                                 data: dict[str, Any]) -> None:
+    def record_approval_decision(self, approval_id: str, decision: str, data: dict[str, Any],
+                                 product_id: str | None = None) -> bool:
+        """Store a decision for one product's approval. Refused without a product."""
+        if not product_id:
+            return False
         with self._lock:
             self._db.execute(
                 """INSERT OR IGNORE INTO approval_decisions (approval_id, decision, data_json,
                    received_at) VALUES (?, ?, ?, ?)""",
-                (approval_id, decision, json.dumps(data), time.time()))
+                (f"{product_id}|{approval_id}", decision, json.dumps(data), time.time()))
+        return True
 
-    def approval_decision(self, approval_id: str) -> str | None:
+    def approval_decision(self, approval_id: str, product_id: str | None = None) -> str | None:
+        if not product_id:
+            return None
         row = self._db.execute("SELECT decision FROM approval_decisions WHERE approval_id = ?",
-                               (approval_id,)).fetchone()
+                               (f"{product_id}|{approval_id}",)).fetchone()
         return row["decision"] if row else None
+
+    # ---- run secrets ----------------------------------------------------------
+
+    def world_secrets(self) -> list[tuple[str, list[str]]]:
+        """Each distinct webhook secret with the products whose orders carried it (newest first)."""
+        rows = self._db.execute(
+            "SELECT product_id, world_json FROM orders WHERE world_json != '{}' "
+            "ORDER BY created_at DESC").fetchall()
+        found: dict[str, list[str]] = {}
+        for r in rows:
+            try:
+                secret = json.loads(r["world_json"]).get("webhook_secret")
+            except ValueError:
+                continue
+            if secret and r["product_id"]:
+                owners = found.setdefault(secret, [])
+                if r["product_id"] not in owners:
+                    owners.append(r["product_id"])
+        return list(found.items())
 
     # ---- inbound webhooks ---------------------------------------------------
 
-    def record_webhook(self, webhook_id: str, type_: str, data: dict[str, Any]) -> bool:
-        """Record an inbound webhook. False if this webhook-id was seen before."""
+    def record_webhook(self, webhook_id: str, type_: str, data: dict[str, Any],
+                       scope: str = "") -> bool:
+        """Record an inbound webhook for one verified run. False if that run saw it before."""
         with self._lock:
             cur = self._db.execute(
                 """INSERT OR IGNORE INTO webhook_events (webhook_id, type, data_json, received_at)
-                   VALUES (?, ?, ?, ?)""", (webhook_id, type_, json.dumps(data), time.time()))
+                   VALUES (?, ?, ?, ?)""",
+                (f"{scope}|{webhook_id}" if scope else webhook_id, type_, json.dumps(data),
+                 time.time()))
             return cur.rowcount == 1

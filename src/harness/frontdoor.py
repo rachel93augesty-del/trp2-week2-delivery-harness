@@ -10,6 +10,7 @@ webhook-id with the first response instead of running it again.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from typing import Any, Literal, NotRequired, TypedDict
@@ -114,15 +115,18 @@ def build_server(cfg: Settings, store: Store, factory: Factory) -> MCPServer:
         """
         if kind == "change" and not product_id:
             return {"accepted": False, "message": "a change order needs product_id"}
-        pid = product_id or order_id
+        # Identity is (run_id, order_id): Sim Hours reuses order ids from run to run. A change
+        # order belongs to the product its own run built.
+        pid = store.product_for_run(product_id, run_id) if product_id else None
         row, created = store.insert_order_if_new({
             "order_id": order_id, "run_id": run_id, "kind": kind, "product_id": pid,
             "client_name": client_name, "request_text": request_text,
             "world": world, "virtual_now": virtual_now,
         })
         if created:
-            factory.start(order_id)
-            log.info("order %s accepted (%s, product %s)", order_id, kind, pid)
+            factory.start(row["order_id"])
+            log.info("order %s accepted (%s, product %s, run %s)", order_id, kind,
+                     row["product_id"], run_id)
         return {
             "accepted": True,
             "product_id": row["product_id"],
@@ -133,7 +137,7 @@ def build_server(cfg: Settings, store: Store, factory: Factory) -> MCPServer:
     @server.tool()
     async def order_status(order_id: str) -> OrderStatusResult:
         """Where an order stands: queued, discovering, building, testing, deploying, live or failed."""
-        row = store.get_order(order_id)
+        row = store.get_order_by_external(order_id)
         if row is None:
             return {"state": "failed", "note": f"unknown order_id {order_id}"}
         result: OrderStatusResult = {"state": row["state"]}
@@ -155,13 +159,14 @@ def build_server(cfg: Settings, store: Store, factory: Factory) -> MCPServer:
         The same request_id twice returns the first result and changes nothing.
         """
         factory.ensure_background()
-        cached = store.get_delivery(request_id)
+        cached = store.get_delivery(request_id, product_id)
         if cached is not None:
             return cached
 
-        lock = request_locks.setdefault(request_id, asyncio.Lock())
+        lock_key = f"{product_id}|{request_id}"
+        lock = request_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
-            cached = store.get_delivery(request_id)
+            cached = store.get_delivery(request_id, product_id)
             if cached is not None:
                 return cached
 
@@ -197,7 +202,7 @@ def build_server(cfg: Settings, store: Store, factory: Factory) -> MCPServer:
                 "summary": _clip(summary),
             }
             saved = store.save_delivery(request_id, product_id, kind, virtual_now or "", result)
-        request_locks.pop(request_id, None)
+        request_locks.pop(lock_key, None)
         return saved
 
     @server.custom_route("/healthz", methods=["GET"])
@@ -208,26 +213,33 @@ def build_server(cfg: Settings, store: Store, factory: Factory) -> MCPServer:
     async def webhooks(request: Request) -> JSONResponse:
         """approval.decided and refund.settled from Sim Hours, signed with world.webhook_secret."""
         body = await request.body()
-        secret = factory.webhook_secret()
-        if not secret:
+        secrets = factory.webhook_secrets()
+        if not secrets:
             return JSONResponse({"error": "no run is open"}, status_code=503)
         headers = {k.lower(): v for k, v in request.headers.items()}
-        try:
-            webhook_id = verify(secret, headers, body)
-        except SignatureError as exc:
-            log.warning("rejected webhook: %s", exc)
-            return JSONResponse({"error": str(exc)}, status_code=401)
+        webhook_id, run_products, scope, error = "", [], "", None
+        for secret, products in secrets:          # the run whose secret signed it owns the event
+            try:
+                webhook_id = verify(secret, headers, body)
+                run_products = products
+                scope = hashlib.sha256(secret.encode()).hexdigest()[:16]
+                break
+            except SignatureError as exc:
+                error = error or exc
+        if not scope:
+            log.warning("rejected webhook: %s", error)
+            return JSONResponse({"error": str(error)}, status_code=401)
         try:
             event = json.loads(body)
         except ValueError:
             return JSONResponse({"error": "body is not JSON"}, status_code=400)
         type_ = str(event.get("type", ""))
         data = event.get("data") or {}
-        if not store.record_webhook(webhook_id, type_, data):
+        if not store.record_webhook(webhook_id, type_, data, scope):
             return JSONResponse({"ok": True, "duplicate": True})
         factory.ensure_background()
         # Answer within 10 s: act in the background. Acting is idempotent per approval.
-        task = asyncio.ensure_future(factory.on_webhook(type_, data))
+        task = asyncio.ensure_future(factory.on_webhook(type_, data, run_products))
         background.add(task)
         task.add_done_callback(background.discard)
         return JSONResponse({"ok": True})
