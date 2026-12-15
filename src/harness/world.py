@@ -115,15 +115,16 @@ class McpWorld:
     async def call(self, tool: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
         delay = self.base_delay
-        for attempt in range(1, self.attempts + 1):
+        attempts = 1 if tool == "ask_person" else self.attempts   # each ask costs question budget
+        for attempt in range(1, attempts + 1):
             try:
                 return await asyncio.wait_for(self._call_once(tool, args), self.call_timeout + 5)
             except WorldError as exc:
-                if not exc.retryable or attempt == self.attempts:
+                if not exc.retryable or attempt == attempts:
                     raise
                 log.warning("%s failed (%s), retry %d", tool, exc.code, attempt)
             except Exception as exc:  # transport errors, timeouts, 5xx
-                if attempt == self.attempts:
+                if attempt == attempts:
                     raise WorldError(tool, "transport", repr(exc)[:300], retryable=True) from exc
                 log.warning("%s transport error (%s), retry %d", tool, type(exc).__name__, attempt)
             await asyncio.sleep(min(delay, self.max_delay) * (0.8 + 0.4 * random.random()))

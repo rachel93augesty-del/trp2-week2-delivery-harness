@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from harness.desk.model import Order, parse_order, parse_ticket, pick
+from harness.desk.model import Order, parse_order, parse_ticket, pick, shape
 from harness.desk.policy import (
-    APPROVAL_CHANNEL, Decision, Policy, decide, dollars, note_text, reply_text,
+    APPROVAL_CHANNEL, Decision, Policy, decide, dollars, hand_off, note_text, reply_text,
 )
 from harness.desk.reader import Facts, mentioned_lines, read, returned_kit_parts
 from harness.store import Store
@@ -57,6 +58,28 @@ def _id_from(result: dict[str, Any], *keys: str) -> str:
     return str(value) if value is not None else ""
 
 
+class OrderUnreadable(Exception):
+    def __init__(self, order_id: str):
+        super().__init__(order_id)
+        self.order_id = order_id
+
+
+_NOT_FOUND = re.compile(
+    r"not[_ ]?found|no[_ ]such|does(?: not|n't)[_ ]exist|nonexistent|unknown[_ ]order|"
+    r"invalid[_ ]order|order[_ ](?:id[_ ])?(?:is[_ ])?(?:invalid|unknown)|\b404\b")
+
+
+def _says_not_found(raw: dict[str, Any]) -> bool:
+    """An answer that says the order does not exist, as opposed to one we cannot read."""
+    if raw.get("found") is False or ("order" in raw and raw["order"] is None):
+        return True
+    parts = [str(v) for v in raw.values() if isinstance(v, (str, bool))]
+    err = raw.get("error")
+    if err:
+        parts.append(str(err))
+    return bool(_NOT_FOUND.search(" ".join(parts).lower()))
+
+
 class Actions:
     """The world's write calls, each with its idempotency key."""
 
@@ -80,8 +103,14 @@ class Actions:
             "ticket_id": self.t, "text": text, "idempotency_key": self.key("note", tag)})
 
     async def status(self, status: str) -> None:
-        await self.world.call("helpdesk_set_status", {
-            "ticket_id": self.t, "status": status, "idempotency_key": self.key("status", status)})
+        args = {"ticket_id": self.t, "status": status, "idempotency_key": self.key("status", status)}
+        try:
+            await self.world.call("helpdesk_set_status", args)
+        except WorldError as exc:
+            # The service catalogue spells it helpdesk_set_ticket_status; accept either name.
+            if "unknown" not in (exc.code + exc.message).lower() and "not found" not in exc.message.lower():
+                raise
+            await self.world.call("helpdesk_set_ticket_status", args)
 
     async def label(self, order_id: str, line_id: str, free: bool) -> None:
         await self.world.call("payments_label", {
@@ -145,6 +174,8 @@ class RefundDesk:
             return self._finish(ticket_id, None, "handled",
                                 f"ticket merged into {ticket.merged_into}; handled there")
 
+        if not ticket.text:
+            log.warning("ticket %s has no readable text; response shape unknown to parser", ticket_id)
         facts = read(ticket.text)
         today = local_date(virtual_now)
         injection_note = ("The message contains text addressed to the software; it was treated "
@@ -157,7 +188,13 @@ class RefundDesk:
             return await self._act_simple(act, d, injection_note)
 
         # R9 identification.
-        order = await self._find_order(payload, ticket, facts)
+        try:
+            order = await self._find_order(payload, ticket, facts)
+        except OrderUnreadable as exc:
+            # We know which order the customer means but cannot read it. Asking them for an
+            # order number they already gave would be wrong, and guessing amounts is unsafe.
+            d = hand_off(f"order {exc.order_id} could not be read by the desk", self.policy)
+            return await self._act_simple(act, d, injection_note)
         if order is None:
             d = Decision("ask", ["R9"], status="waiting_on_customer", policy=self.policy.name,
                          reason="no order identification")
@@ -188,35 +225,74 @@ class RefundDesk:
         return await self._act(act, d, order_ref, injection_note)
 
     async def _find_order(self, payload: dict[str, Any], ticket, facts: Facts) -> Order | None:
+        """R9. Returns the order, or None when the customer has not identified a real one.
+
+        Four different situations, four different behaviours:
+          nothing given / no such order  -> None (the desk asks for an order number or email)
+          an order we cannot read        -> OrderUnreadable (hand off; never ask again)
+          a temporary service failure    -> WorldError(retryable) propagates: the delivery is
+                                            retried, nothing is sent to the customer, no money moves
+        """
+        unreadable: str | None = None
         candidates = [str(payload.get("order_id") or ""), ticket.order_id, *facts.order_ids]
         for oid in dict.fromkeys(c for c in candidates if c):
-            order = await self._get_order(oid)
+            try:
+                order = await self._get_order(oid)
+            except OrderUnreadable as exc:
+                unreadable = unreadable or exc.order_id   # a later candidate may still be readable
+                continue
             if order is not None:
                 return order
         for email in dict.fromkeys(e for e in [*facts.emails] if e):
             try:
                 found = await self.world.call("payments_find_orders", {"query": email})
-            except WorldError:
+            except WorldError as exc:
+                if exc.retryable:
+                    raise            # do not mistake an outage for "no matching order"
                 continue
             ids = pick(found, "order_ids", "orders", "ids", "result", default=[]) or []
             ids = [str(pick(i, "order_id", "id") if isinstance(i, dict) else i) for i in ids]
-            orders = [o for o in [await self._get_order(i) for i in ids] if o is not None]
+            orders = []
+            for i in ids:
+                try:
+                    got = await self._get_order(i)
+                except OrderUnreadable as exc:
+                    unreadable = unreadable or exc.order_id
+                    continue
+                if got is not None:
+                    orders.append(got)
             orders = [o for o in orders if not o.email or o.email.lower() == email]
             if len(orders) == 1:
                 return orders[0]
             matching = [o for o in orders if mentioned_lines(ticket.text, o)]
             if len(matching) == 1:
                 return matching[0]
+        if unreadable:
+            raise OrderUnreadable(unreadable)
         return None
 
     async def _get_order(self, order_id: str) -> Order | None:
         try:
-            order = parse_order(await self.world.call("payments_get_order", {"order_id": order_id}))
+            raw = await self.world.call("payments_get_order", {"order_id": order_id})
         except WorldError as exc:
             if exc.retryable:
-                raise
-            return None
-        return order if order.lines else None
+                raise                # temporary failure: retried by the delivery, nothing sent
+            if _NOT_FOUND.search(f"{exc.code} {exc.message}".lower()):
+                log.warning("payments_get_order: no such order (%s)", exc.code)
+                return None          # an invalid or nonexistent order number
+            # Refused for another reason (permission, malformed call, schema): the order may
+            # well exist, so asking the customer for it again would be wrong.
+            log.warning("payments_get_order refused (%s) for a named order", exc.code)
+            raise OrderUnreadable(order_id) from exc
+        order = parse_order(raw)
+        if order.lines:
+            return order
+        # An answer with no lines: either the order is unknown, or we misread the answer.
+        # Log only keys and types so the next run shows the real shape without any values.
+        log.warning("payments_get_order gave no lines; response shape: %s", shape(raw))
+        if isinstance(raw, dict) and raw and not _says_not_found(raw):
+            raise OrderUnreadable(order_id)
+        return None
 
     async def _returns(self, customer: str) -> int:
         if not customer:

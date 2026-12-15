@@ -24,6 +24,57 @@ def pick(d: dict[str, Any] | None, *keys: str, default: Any = None) -> Any:
     return default
 
 
+_ENVELOPE_KEYS = ("result", "data", "structuredContent", "structured_content", "content")
+
+
+def unwrap(data: Any, *record_keys: str) -> dict[str, Any]:
+    """Peel response envelopes off a tool answer and return the record itself.
+
+    An envelope is a dict key whose value is itself a dict (or a JSON string holding one):
+    {"order": {...}}, {"result": {...}}, {"data": {"order": {...}}}. A scalar under the same
+    name ("order": "HO-101") is a field of the record, never the record, so it is left alone.
+    """
+    import json
+    for _ in range(4):
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                return {}
+        if isinstance(data, list) and len(data) == 1:
+            data = data[0]
+        if not isinstance(data, dict):
+            return {}
+        inner = None
+        for key in (*record_keys, *_ENVELOPE_KEYS):
+            v = data.get(key)
+            if isinstance(v, dict) or (isinstance(v, str) and v.strip().startswith("{")):
+                inner = v
+                break
+        if inner is None:
+            return data
+        data = inner
+    return data if isinstance(data, dict) else {}
+
+
+def shape(data: Any, depth: int = 2) -> Any:
+    """Keys and value types only, no values: safe to log when a response is not understood."""
+    if isinstance(data, dict) and depth:
+        return {k: shape(v, depth - 1) for k, v in list(data.items())[:30]}
+    if isinstance(data, list):
+        return [shape(data[0], depth - 1)] if data and depth else "list"
+    return type(data).__name__
+
+
+def ident(value: Any, *keys: str) -> str:
+    """An id given as a string, a number, or a small object ({"id": ...})."""
+    if isinstance(value, dict):
+        value = pick(value, *keys, "id")
+    if isinstance(value, bool) or value is None:
+        return ""
+    return str(value).strip()
+
+
 def cents(value: Any) -> int:
     if value is None or value == "":
         return 0
@@ -103,7 +154,7 @@ class Order:
 
 
 def parse_order(data: dict[str, Any]) -> Order:
-    data = pick(data, "order", default=data)
+    data = unwrap(data, "order")
     lines = []
     for raw in pick(data, "lines", "items", "line_items", default=[]) or []:
         paid = cents(pick(raw, "paid", "price_paid", "amount_paid", "price"))
@@ -136,8 +187,8 @@ def parse_order(data: dict[str, Any]) -> Order:
         if fee:
             lines.append(Line(SHIP, SHIP, "Shipping", cents(fee), cents(fee), False, 0, 0, cents(fee)))
     return Order(
-        order_id=str(pick(data, "order_id", "id", default="")),
-        customer=str(pick(data, "customer", "customer_id", default="")),
+        order_id=ident(pick(data, "order_id", "id", default=""), "order_id"),
+        customer=ident(pick(data, "customer", "customer_id", default=""), "customer_id"),
         email=str(pick(data, "email", "customer_email", default="")),
         delivered_on=as_date(pick(data, "delivered_on", "delivery_date", "delivered_at")),
         gift=as_bool(pick(data, "gift", "is_gift", default=False)),
@@ -168,13 +219,13 @@ def _merged(value: Any) -> str:
 
 
 def parse_ticket(data: dict[str, Any], ticket_id: str) -> Ticket:
-    data = pick(data, "ticket", default=data)
+    data = unwrap(data, "ticket")
     subject = str(pick(data, "subject", default=""))
     body = str(pick(data, "text", "body", "message", "description", default=""))
     return Ticket(
         ticket_id=str(pick(data, "ticket_id", "id", default=ticket_id)),
-        customer=str(pick(data, "customer", "customer_id", default="")),
-        order_id=str(pick(data, "order_id", "order", default="") or ""),
+        customer=ident(pick(data, "customer", "customer_id", default=""), "customer_id"),
+        order_id=ident(pick(data, "order_id", "order", "order_ref", default=""), "order_id"),
         channel=str(pick(data, "channel", default="")),
         text=(subject + "\n" + body).strip() if subject and subject not in body else body,
         status=str(pick(data, "status", default="")),

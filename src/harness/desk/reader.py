@@ -55,7 +55,9 @@ MISSING = [r"\bmissing\b(?! (?:the |my )?(?:tags?|receipt|box|packaging|invoice)
            rf"\bwithout (?:the|its|their) {_NOT_A_PART}",
            rf"\bdon't have (?:the|its) {_NOT_A_PART}", rf"\bcan't find (?:the|its) {_NOT_A_PART}",
            rf"\bthrew (?:out|away) the {_NOT_A_PART}", rf"\bnot including (?:the|its) {_NOT_A_PART}"]
-GIFT = [r"\bgift\b", r"\bgifted\b", r"\bpresent\b", r"\bgave (?:it|this|them) to me\b", r"\bwas given\b"]
+# R8 concerns the gift *recipient*. A buyer saying "I bought it as a gift" is not one.
+GIFT = [r"\b(?:received|got|given|gifted)\b[^.]{0,40}\b(?:a )?gift\b", r"\bgift (?:from|to me)\b",
+        r"\bgifted me\b", r"\bpresent from\b", r"\bgave (?:it|this|them) to me\b", r"\bwas given\b"]
 WANTS_CREDIT = [r"\bstore credit\b", r"\bcredit is fine\b", r"\bgift card\b", r"\bvoucher\b",
                 r"\baccount credit\b", r"\bcredit (?:would be|is) (?:fine|ok|okay|great)\b"]
 WANTS_EXCHANGE = [r"\bexchange\b", r"\bswap\b", r"\bdifferent size\b", r"\banother size\b",
