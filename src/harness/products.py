@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -29,23 +30,72 @@ from harness.desk.app import RefundDesk, on_approval_decided, poll_approvals
 from harness.desk.examples import gate
 from harness.desk.policy import POLICY_V1, Policy, policy_from_change
 from harness.store import Store
-from harness.world import McpWorld, World
+from harness.world import McpWorld, World, WorldError
 
 log = logging.getLogger(__name__)
 
 AppHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 WorldFactory = Callable[[str, str], World]   # (mcp_url, token) -> World
 
-DISCOVERY_QUESTIONS = {
-    "rosa": "Which return tickets should go to your team instead of being closed automatically, "
-            "and how will you measure success?",
-    "tomas": "What is the approval limit for a refund or store credit, is it per refund, and when "
-             "is shipping refunded or a label fee charged? Do refunds go to the original payment method?",
-    "ivy": "How should replies to customers be written and signed, and how should we handle gift "
-           "returns, final-sale items, kit parts and items returned with missing parts?",
-    "sam": "Where do approval requests go, how do decisions reach our app, which service errors "
-           "should we retry, and is everything in test mode?",
+# One narrow topic per question: the people tend to give one rule per answer, so a question
+# that bundles five topics gets one of them. Asked in order per person; people run in parallel.
+# 4 + 7 + 9 + 7 = 27 questions, under the 60-per-order limit with room for repeats of none.
+DISCOVERY_QUESTIONS: dict[str, list[tuple[str, str]]] = {
+    "rosa": [
+        ("success", "What exactly counts as success for this desk, and what must never happen?"),
+        ("escalation", "Which kinds of tickets must always go to a person on your team rather than "
+                       "be handled by the software?"),
+        ("routine", "Which routine tickets do you expect the software to close on its own, "
+                    "start to finish?"),
+        ("missing_info", "When a customer gives no order number or the wrong one, what should the "
+                         "software do?"),
+    ],
+    "tomas": [
+        ("approval_limit", "Above what amount does a refund or store credit need approval, and is "
+                           "an amount exactly at the limit allowed without it?"),
+        ("approval_where", "Where do approval requests go, and what must happen to the customer's "
+                           "money until someone decides?"),
+        ("limits", "What is the most we may refund or credit for a returned item, counting earlier "
+                   "refunds and credits on the same order?"),
+        ("label_fee", "When is a return label fee charged, how much, and when is it waived?"),
+        ("shipping", "When is the original shipping fee refunded?"),
+        ("duplicates", "How do we make sure the same refund is never paid twice?"),
+        ("tax_cents", "Do prices include tax, and in what unit do you want amounts handled?"),
+    ],
+    "ivy": [
+        ("window", "How many days after delivery can a customer return an item for a full refund, "
+                   "and which day counts as day zero?"),
+        ("late", "What happens to a return after that window, and for how long?"),
+        ("defective", "How are defective items handled, for how long after delivery, and what comes "
+                      "first: replacement or refund?"),
+        ("final_sale", "What is the rule for final-sale items?"),
+        ("gift", "What is the rule when the person returning an item received it as a gift?"),
+        ("missing_parts", "What happens to the refund when an item comes back with parts missing?"),
+        ("kits", "How is a refund worked out when only some parts of a kit are returned?"),
+        ("history", "What do you do about a customer with many returns, and what counts as many?"),
+        ("tone", "How should replies to customers be written, and must each cite the policy "
+                 "rule it rests on?"),
+    ],
+    "sam": [
+        ("services", "Which services can the software call, and which actions change something "
+                     "that cannot be undone?"),
+        ("test_mode", "Is the practice copy of the services separate from the live copy, and when "
+                      "do we switch?"),
+        ("idempotency", "What do you require for idempotency: how must repeated or duplicate requests be handled so nothing happens twice?"),
+        ("webhooks", "Which webhook events are sent to our app, how are they signed, and what if one arrives "
+                     "twice?"),
+        ("failures", "Which service errors are temporary, how should we retry, and how long may we "
+                     "take to answer a delivery?"),
+        ("release", "What do you need from us to release a version, and how is a change order "
+                    "released without a gap?"),
+        ("change", "After a policy change, which tickets follow the new rules and which keep the "
+                   "old ones?"),
+    ],
 }
+MAX_QUESTIONS = 40            # distinct questions asked
+MAX_ASK_ATTEMPTS = 54         # every call, retries included: stays under the 60-per-order limit
+ASK_TIMEOUT_S = 25.0          # answers took 3-12 s in the first run; stalls lasted 45 s and then cleared
+DISCOVERY_BUDGET_S = 240.0    # stop starting new questions after this; the build must not wait longer
 
 
 async def stub_app(delivery: dict[str, Any]) -> dict[str, Any]:
@@ -226,10 +276,17 @@ class Factory:
 
         self.store.update_order(oid, state="deploying", stage="deploying")
         version = bump_minor(current)
-        if self.world(pid, "app_token") is not None:
+        deployed = self.world(pid, "app_token") is not None
+        if deployed:
             self.store.save_version(pid, version, {"policy": policy.to_json(), "order_id": oid})
             self._deploy(pid, version, policy)          # new version up beside the old one
+            # The new version must behave as ordered before it takes traffic or is reported live.
+            problems = self.verify_deployed(pid, version, policy, holiday)
+            if problems:
+                raise RuntimeError("release check failed: " + "; ".join(problems[:5]))
         self.store.set_live_version(pid, version)       # then switch traffic
+        if deployed and self.store.live_version(pid) != version:
+            raise RuntimeError(f"traffic did not switch to {version}")
         token = world.get("factory_token") or self.store.latest_world(pid).get("factory_token")
         url = world.get("mcp_url") or self.store.latest_world(pid).get("mcp_url")
         note = f"policy {policy.name}: approval limit ${policy.approval_threshold // 100}"
@@ -244,6 +301,28 @@ class Factory:
                 note += f"; report_change_live failed: {exc}"[:300]
         self.store.update_order(oid, state="live", stage="live", release=version, note=note)
 
+    def verify_deployed(self, product_id: str, version: str, policy: Policy,
+                        holiday: bool) -> list[str]:
+        """Check the version that will serve traffic, not just the policy we meant to deploy.
+
+        The registered desk must hold the ordered policy, the stored release must reload to the
+        same policy (a restart restores from it), and that policy must pass the brief's examples.
+        Nothing here touches the live services.
+        """
+        handler = self.app_for(product_id, version)
+        live = getattr(handler, "policy", None)
+        if live is None:
+            return [f"no refund desk is registered for version {version}"]
+        problems = []
+        if live != policy:
+            problems.append(f"version {version} runs policy {live.name}, not the ordered {policy.name}")
+        stored = [Policy.from_json(c["policy"]) for p, v, c in self.store.versions()
+                  if p == product_id and v == version]
+        if not stored or stored[0] != policy:
+            problems.append(f"the stored release for {version} does not reload to the ordered policy")
+        problems += (gate(live, holiday=holiday) if _is_brief_holiday(live) else _sanity(live))
+        return problems
+
     # ---- helpers --------------------------------------------------------------------
 
     async def _discover(self, product_id: str, world: dict[str, Any]) -> dict[str, Any]:
@@ -256,13 +335,43 @@ class Factory:
         except Exception as exc:
             answers["view_error"] = repr(exc)[:200]
         if self.cfg.ask_people:
-            async def ask(pid: str, q: str) -> None:
-                try:
-                    answers[pid] = {"question": q, "answer": await asyncio.wait_for(
-                        w.call("ask_person", {"persona_id": pid, "question": q}), 45)}
-                except Exception as exc:
-                    answers[pid] = {"question": q, "error": repr(exc)[:200]}
-            await asyncio.gather(*(ask(p, q) for p, q in DISCOVERY_QUESTIONS.items()))
+            asked = attempts = 0
+            started = time.monotonic()
+
+            async def ask_once(pid: str, q: str) -> Any:
+                nonlocal attempts
+                attempts += 1
+                return await asyncio.wait_for(
+                    w.call("ask_person", {"persona_id": pid, "question": q}), ASK_TIMEOUT_S)
+
+            async def person(pid: str, items: list[tuple[str, str]]) -> None:
+                nonlocal asked
+                found: list[dict[str, Any]] = []
+                answers[pid] = found
+                for topic, q in items:
+                    if asked >= MAX_QUESTIONS or time.monotonic() - started > DISCOVERY_BUDGET_S:
+                        break
+                    asked += 1
+                    entry: dict[str, Any] = {"topic": topic, "question": q}
+                    # A first call that stalls is retried once (the first run's stalls cleared on
+                    # retry); every call counts toward MAX_ASK_ATTEMPTS, below the 60 limit.
+                    for attempt in (1, 2):
+                        if attempts >= MAX_ASK_ATTEMPTS:
+                            entry["error"] = "question budget reserve reached"
+                            break
+                        try:
+                            entry["answer"] = await ask_once(pid, q)
+                            entry.pop("error", None)
+                            break
+                        except Exception as exc:
+                            entry["error"] = repr(exc)[:200]
+                            if isinstance(exc, WorldError) and not exc.retryable:
+                                break          # a refusal will not change on a second try
+                    found.append(entry)
+
+            await asyncio.gather(*(person(p, items) for p, items in DISCOVERY_QUESTIONS.items()))
+            answers["ask_attempts"] = attempts
+            answers["questions_asked"] = asked
         return answers
 
     def _write_mold(self, product_id: str, order: dict[str, Any], policy: Policy,
@@ -279,6 +388,8 @@ class Factory:
                 "hand_off_reply": "short reply that the team will follow up, plus internal note",
             },
             "discovery": answers,
+            "discovery_note": "answers are what the client's people actually said; everything in "
+                              "'defaults' and the policy was taken from the brief, not discovered",
         }
         path.write_text(json.dumps(mold, indent=2, default=str))
 

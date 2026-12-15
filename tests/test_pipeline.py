@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import json
 import time
 import uuid
@@ -121,3 +122,33 @@ def test_ticket_before_change_keeps_old_answer_when_resent(client, fake):
     wait_live(client, "chg-2")
     assert call(client, "deliver", args) == before
     assert len(fake.done("payments_refund")) == 1
+
+
+def test_discovery_is_focused_within_budget_and_not_repeated(client, fake):
+    start(client, fake)
+    qs = [(q["persona_id"], q["question"]) for q in fake.questions]
+    assert 12 <= len(qs) <= 40 and len(qs) == len(set(qs))      # budget is 60 per order
+    per = {p: sum(1 for x, _ in qs if x == p) for p in ("rosa", "tomas", "ivy", "sam")}
+    assert all(n >= 4 for n in per.values())
+    text = " ".join(q for _, q in qs).lower()
+    for topic in ("approval", "label", "final-sale", "gift", "kit", "idempot", "webhook", "retry"):
+        assert topic in text
+
+
+def test_ask_person_is_never_retried():
+    import asyncio
+    from harness.world import McpWorld
+    w = McpWorld("https://x.invalid/mcp", "tok", base_delay=0)
+    calls = []
+
+    async def boom(tool, args):
+        calls.append(tool)
+        raise OSError("down")
+    w._call_once = boom
+    with pytest.raises(Exception):
+        asyncio.run(w.call("ask_person", {"persona_id": "rosa", "question": "q"}))
+    assert calls == ["ask_person"]
+    calls.clear()
+    with pytest.raises(Exception):
+        asyncio.run(w.call("helpdesk_get_ticket", {"ticket_id": "T"}))
+    assert len(calls) == w.attempts
