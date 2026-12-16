@@ -24,7 +24,7 @@ def pick(d: dict[str, Any] | None, *keys: str, default: Any = None) -> Any:
     return default
 
 
-_ENVELOPE_KEYS = ("result", "data", "structuredContent", "structured_content", "content")
+_ENVELOPE_KEYS = ("result", "data", "response", "structuredContent", "structured_content", "content")
 
 
 def unwrap(data: Any, *record_keys: str) -> dict[str, Any]:

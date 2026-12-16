@@ -61,6 +61,26 @@ def _parse_error(tool: str, text: str) -> WorldError:
     return WorldError(tool, code, message, retryable=code.lower() in RETRYABLE_CODES)
 
 
+def unwrap_envelope(tool: str, value: dict[str, Any]) -> dict[str, Any]:
+    """Sim Hours wraps answers as {ok, data: {status, replayed, response, tool}, error, grade}.
+
+    Return the nested response; raise WorldError when ok is false or error is set. Any other
+    shape is returned unchanged.
+    """
+    if not isinstance(value.get("ok"), bool) or not ({"data", "error"} & value.keys()):
+        return value
+    err = value.get("error")
+    if value["ok"] is False or err:
+        if isinstance(err, str):
+            raise _parse_error(tool, err)
+        raise _parse_error(tool, json.dumps({"error": err if isinstance(err, dict) else {}}))
+    data = value.get("data")
+    if isinstance(data, dict) and "response" in data:
+        inner = data["response"]
+        return inner if isinstance(inner, dict) else {"result": inner}
+    return data if isinstance(data, dict) else value
+
+
 def parse_result(tool: str, result: Any) -> dict[str, Any]:
     """Turn a CallToolResult into a dict, or raise WorldError."""
     texts = [c.text for c in (getattr(result, "content", None) or []) if hasattr(c, "text")]
@@ -69,11 +89,11 @@ def parse_result(tool: str, result: Any) -> dict[str, Any]:
     structured = getattr(result, "structured_content", None) or getattr(
         result, "structuredContent", None)
     if isinstance(structured, dict):
-        return structured
+        return unwrap_envelope(tool, structured)
     for text in texts:
         try:
             value = json.loads(text)
-            return value if isinstance(value, dict) else {"result": value}
+            return unwrap_envelope(tool, value) if isinstance(value, dict) else {"result": value}
         except ValueError:
             continue
     return {"text": "\n".join(texts)}
